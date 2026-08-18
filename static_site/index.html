@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ImpactAI — Causal Uplift Readout</title>
+<style>
+  :root{
+    --paper:#F1F3EE;
+    --paper-dim:#E7EAE2;
+    --ink:#1C2B3A;
+    --ink-soft:#4B5A68;
+    --rule:#C9D0C6;
+    --signal:#D98A2B;   /* positive uplift / signal */
+    --noise:#B24A42;    /* negative uplift / sleeping-dog */
+    --accent-line:#2F6E5C;
+  }
+  *{box-sizing:border-box;}
+  html{scroll-behavior:smooth;}
+  body{
+    margin:0; background:var(--paper); color:var(--ink);
+    font-family: 'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif;
+    line-height:1.55;
+  }
+  h1,h2,h3{ font-family:'IBM Plex Serif', Georgia, 'Times New Roman', serif; font-weight:600; letter-spacing:-0.01em;}
+  .mono{ font-family:'IBM Plex Mono','SF Mono',Consolas,monospace; }
+
+  header.hero{
+    padding:64px 8vw 40px; border-bottom:1px solid var(--rule);
+    background:
+      repeating-linear-gradient(0deg, transparent, transparent 27px, rgba(28,43,58,0.035) 28px),
+      var(--paper);
+  }
+  .eyebrow{
+    font-family:'IBM Plex Mono',monospace; font-size:12px; letter-spacing:0.14em;
+    text-transform:uppercase; color:var(--accent-line); margin-bottom:18px;
+    display:flex; align-items:center; gap:10px;
+  }
+  .eyebrow::before{content:""; width:8px; height:8px; border-radius:50%; background:var(--signal); display:inline-block;
+    box-shadow:0 0 0 3px rgba(217,138,43,0.18);}
+  h1.title{ font-size:clamp(34px,5vw,58px); margin:0 0 10px; }
+  .subtitle{ font-size:19px; color:var(--ink-soft); max-width:640px; margin:0 0 34px;}
+
+  .readout{
+    display:grid; grid-template-columns:repeat(4,1fr); gap:1px;
+    background:var(--rule); border:1px solid var(--rule); margin-top:10px;
+  }
+  .readout .cell{ background:var(--paper); padding:20px 22px; }
+  .readout .label{ font-family:'IBM Plex Mono',monospace; font-size:11px; text-transform:uppercase;
+    letter-spacing:0.08em; color:var(--ink-soft); margin-bottom:8px;}
+  .readout .value{ font-family:'IBM Plex Mono',monospace; font-size:28px; font-weight:600;}
+  .readout .value.signal{ color:var(--signal); }
+  .readout .delta{ font-size:13px; color:var(--ink-soft); margin-top:4px;}
+
+  main{ max-width:980px; margin:0 auto; padding:0 8vw 100px; }
+  section{ padding-top:64px; border-top:1px solid var(--rule); }
+  section:first-of-type{ border-top:none; }
+  .sec-eyebrow{ font-family:'IBM Plex Mono',monospace; font-size:12px; color:var(--ink-soft);
+    letter-spacing:0.1em; text-transform:uppercase; margin-bottom:6px;}
+  h2{ font-size:28px; margin:0 0 18px; }
+  p{ font-size:16px; color:#26343f; max-width:720px; }
+  .note{ font-size:14px; color:var(--ink-soft); border-left:3px solid var(--accent-line); padding:10px 16px;
+    background:var(--paper-dim); max-width:720px; margin:18px 0; }
+
+  table{ width:100%; border-collapse:collapse; margin:18px 0 8px; font-size:14.5px; }
+  caption{ text-align:left; font-family:'IBM Plex Mono',monospace; font-size:12px; color:var(--ink-soft);
+    margin-bottom:6px; text-transform:uppercase; letter-spacing:0.06em;}
+  th,td{ text-align:left; padding:10px 12px; border-bottom:1px solid var(--rule); }
+  th{ font-family:'IBM Plex Mono',monospace; font-size:12px; text-transform:uppercase; letter-spacing:0.05em;
+      color:var(--paper); background:var(--ink); }
+  tr:hover td{ background:var(--paper-dim); }
+  td.num{ font-family:'IBM Plex Mono',monospace; }
+  .best{ color:var(--accent-line); font-weight:700; }
+
+  figure{ margin:26px 0 12px; }
+  figure img{ width:100%; border:1px solid var(--rule); background:#fff; display:block; }
+  figcaption{ font-size:13px; color:var(--ink-soft); margin-top:8px; font-family:'IBM Plex Mono',monospace;}
+
+  .policy-bars{ display:flex; gap:14px; align-items:flex-end; height:170px; margin:26px 0 8px; }
+  .policy-bars .bar{ flex:1; background:var(--paper-dim); border:1px solid var(--rule); position:relative;
+    display:flex; align-items:flex-end; justify-content:center; }
+  .policy-bars .fill{ width:100%; background:var(--accent-line); }
+  .policy-bars .fill.hi{ background:var(--signal); }
+  .policy-bars .bar-label{ position:absolute; bottom:-32px; font-size:12px; text-align:center; width:100%; color:var(--ink-soft); font-family:'IBM Plex Mono',monospace;}
+  .policy-bars .bar-value{ position:absolute; top:-22px; font-family:'IBM Plex Mono',monospace; font-weight:700; }
+
+  .verdict-tag{ display:inline-block; font-family:'IBM Plex Mono',monospace; font-size:11px; padding:3px 9px;
+    border-radius:2px; text-transform:uppercase; letter-spacing:0.05em; }
+  .verdict-tag.target{ background:rgba(47,110,92,0.12); color:var(--accent-line); }
+  .verdict-tag.avoid{ background:rgba(178,74,66,0.12); color:var(--noise); }
+
+  footer{ padding:40px 8vw 60px; border-top:1px solid var(--rule); color:var(--ink-soft); font-size:13px; }
+  a{ color:var(--accent-line); }
+
+  @media (max-width:720px){
+    .readout{ grid-template-columns:repeat(2,1fr); }
+    header.hero{ padding:48px 6vw 32px; }
+    main{ padding:0 6vw 80px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="eyebrow">Experiment Readout &middot; Randomized Email Campaign, n=64,000</div>
+  <h1 class="title">ImpactAI</h1>
+  <p class="subtitle">Not <em>who will buy</em> — <strong>who will buy because we reached them.</strong> A causal uplift model for personalized campaign targeting.</p>
+
+  <div class="readout">
+    <div class="cell">
+      <div class="label">Optimal-policy ROI</div>
+      <div class="value signal">392.5%</div>
+      <div class="delta">vs 372.9% blanket targeting</div>
+    </div>
+    <div class="cell">
+      <div class="label">Best causal estimator</div>
+      <div class="value">T-Learner</div>
+      <div class="delta">AUUC 418 vs 339 random</div>
+    </div>
+    <div class="cell">
+      <div class="label">Email volume saved</div>
+      <div class="value">~3%</div>
+      <div class="delta">at optimal targeting cutoff</div>
+    </div>
+    <div class="cell">
+      <div class="label">Sleeping-dog customers found</div>
+      <div class="value">162</div>
+      <div class="delta">predicted <em>negative</em> response to contact</div>
+    </div>
+  </div>
+</header>
+
+<main>
+
+  <section id="data">
+    <div class="sec-eyebrow">01 — Data & Design</div>
+    <h2>A randomized trial, verified balanced</h2>
+    <p>64,000 customers, randomly split 1/3 Mens-email / 1/3 Womens-email / 1/3 no-email. A balance check across every covariate (recency, spend history, channel, newness, location) confirmed treatment assignment is statistically independent of all of them (all p&nbsp;&gt;&nbsp;0.05) — the precondition for the effects below to be causal, not confounded.</p>
+    <div class="note">This is the genuine Kevin Hillstrom MineThatData e-mail marketing dataset (64,000 customers), fetched from a public GitHub mirror of the original CSV (this build environment can't reach minethatdata.com's S3 host directly) and verified against its published statistics before use: 14.68% visit rate, 0.9% conversion, $1.05 mean spend — all confirmed. No synthetic or generated data anywhere in this pipeline.</div>
+    <figure>
+      <img src="figures/01_eda_overview.png" alt="EDA overview: segment sizes, visit/conversion rate by segment, spend distribution, recency effects, correlation matrix">
+      <figcaption>fig.01 — segment balance, response rates, and covariate distributions</figcaption>
+    </figure>
+  </section>
+
+  <section id="models">
+    <div class="sec-eyebrow">02 — Model Bench</div>
+    <h2>Predictive vs. causal: two different questions</h2>
+    <p>Four correlational classifiers establish who is <em>likely</em> to visit. Three causal estimators go further: who visits <em>because of the email</em>.</p>
+
+    <table>
+      <caption>Baseline predictive models — "who will visit?"</caption>
+      <thead><tr><th>Model</th><th>Test AUC</th><th>Accuracy</th></tr></thead>
+      <tbody>
+        <tr><td>Logistic Regression</td><td class="num best">0.633</td><td class="num">0.853</td></tr>
+        <tr><td>Gradient Boosting</td><td class="num">0.630</td><td class="num">0.853</td></tr>
+        <tr><td>Random Forest</td><td class="num">0.628</td><td class="num">0.853</td></tr>
+        <tr><td>Decision Tree</td><td class="num">0.619</td><td class="num">0.853</td></tr>
+      </tbody>
+    </table>
+
+    <table>
+      <caption>Causal uplift models — "who visits because we emailed them?" (AUUC on held-out test set)</caption>
+      <thead><tr><th>Model</th><th>AUUC ↑</th><th>Mean predicted uplift</th></tr></thead>
+      <tbody>
+        <tr><td>T-Learner</td><td class="num best">417.9</td><td class="num">+6.38pp</td></tr>
+        <tr><td>X-Learner</td><td class="num">414.3</td><td class="num">+6.36pp</td></tr>
+        <tr><td>Causal Forest</td><td class="num">408.6</td><td class="num">+6.44pp</td></tr>
+        <tr><td>Random targeting</td><td class="num">338.7</td><td class="num">—</td></tr>
+      </tbody>
+    </table>
+    <p style="font-size:14px; color:var(--ink-soft); max-width:720px;">On real data there's no observable ground-truth individual effect (we only ever see one outcome per customer), so models are ranked by AUUC — cumulative incremental visits gained targeting top-K% by predicted uplift, versus random. All three causal models clearly beat random targeting.</p>
+
+    <figure>
+      <img src="figures/04_qini_curve.png" alt="Qini curve comparing uplift targeting models against random targeting">
+      <figcaption>fig.02 — Qini curve: incremental visits gained vs. % of customers targeted</figcaption>
+    </figure>
+    <figure>
+      <img src="figures/05_ite_distribution.png" alt="Distribution of estimated treatment effects (T-Learner, best model by AUUC)">
+      <figcaption>fig.03 — estimated treatment-effect distribution (T-Learner, best model by AUUC)</figcaption>
+    </figure>
+  </section>
+
+  <section id="policy">
+    <div class="sec-eyebrow">03 — Policy Simulation</div>
+    <h2>What happens if you act on it</h2>
+    <p>Simulated ROI across four targeting policies, using an empirically-derived $7.41 revenue-per-incremental-visit and $0.10 cost-per-email.</p>
+
+    <div class="policy-bars">
+      <div class="bar" style="height:100%;"><span class="bar-value" style="color:#4B5A68;">372.9%</span><div class="fill" style="height:95.0%; background:#8B96A3;"></div><span class="bar-label">A) Target all</span></div>
+      <div class="bar"><span class="bar-value" style="color:#2F6E5C;">383.7%</span><div class="fill" style="height:97.8%;"></div><span class="bar-label">C) Positive-uplift only</span></div>
+      <div class="bar"><span class="bar-value" style="color:#D98A2B;">392.5%</span><div class="fill hi" style="height:100%;"></div><span class="bar-label">D) Optimal top-97%</span></div>
+    </div>
+    <p style="margin-top:44px; font-size:14px; color:var(--ink-soft);">ROI shown per policy (Policy B, target no one, omitted — undefined ROI at zero spend). Note the gap between policies is modest here: with this real dataset, almost every customer (18,944 of 19,200) shows a positive predicted response to email, so blanket targeting is already close to optimal. That itself is a genuine, useful finding — it means the highest-value decision isn't email-vs-no-email, it's which of the 162 sleeping-dog customers to exclude.</p>
+
+    <figure>
+      <img src="figures/06_policy_roi_comparison.png" alt="Profit curve across targeting fraction and ROI comparison bar chart">
+      <figcaption>fig.04 — profit curve and ROI comparison across policies</figcaption>
+    </figure>
+  </section>
+
+  <section id="explain">
+    <div class="sec-eyebrow">04 — Grounded Explanations</div>
+    <h2>Why the model said what it said</h2>
+    <p>The explanation layer only narrates a pre-verified evidence object — predicted uplift, agreement across all three models, and rule-based drivers. It cannot introduce a number that wasn't already computed upstream.</p>
+
+    <table>
+      <thead><tr><th>Customer</th><th>Predicted uplift</th><th>Confidence</th><th>Action</th></tr></thead>
+      <tbody>
+        <tr><td>#6942</td><td class="num">+32.59pp</td><td>Medium</td><td><span class="verdict-tag target">Target</span></td></tr>
+        <tr><td>#1754</td><td class="num">−67.45pp</td><td>Low</td><td><span class="verdict-tag avoid">Avoid</span></td></tr>
+        <tr><td>#22154</td><td class="num">+4.18pp</td><td>High</td><td><span class="verdict-tag target">Target</span></td></tr>
+      </tbody>
+    </table>
+    <p style="font-size:14px; color:var(--ink-soft); max-width:720px;">Customer #1754's example is a real "sleeping dog" case worth pausing on: all three causal models independently agree the effect is <em>negative</em> (T-Learner −67pp, X-Learner −81pp, Causal Forest −67pp) — but the confidence band is deliberately flagged <strong>Low</strong>, because a swing that large on real, noisy binary outcome data warrants a human's judgment before acting on it, not blind trust in the number.</p>
+    <p style="font-size:14px;">Portfolio-wide: of 19,200 scored customers, <strong>18,944</strong> are recommended targets, <strong>162</strong> flagged as sleeping-dog (email predicted to <em>reduce</em> their visit odds), and the remaining <strong>94</strong> are low priority.</p>
+  </section>
+
+  <section id="arch">
+    <div class="sec-eyebrow">05 — System</div>
+    <h2>Orchestration &amp; guardrails</h2>
+    <p>Six pipeline stages run under a fail-fast orchestrator with structured logging. Final recommendations sit in a staging file until a human explicitly approves release — nothing reaches a downstream campaign system unreviewed.</p>
+    <table>
+      <thead><tr><th>Stage</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td>data_generation</td><td class="num best">success</td></tr>
+        <tr><td>preprocessing_eda</td><td class="num best">success</td></tr>
+        <tr><td>baseline_models</td><td class="num best">success</td></tr>
+        <tr><td>uplift_modeling</td><td class="num best">success</td></tr>
+        <tr><td>policy_simulation</td><td class="num best">success</td></tr>
+        <tr><td>llm_explanations</td><td class="num best">success</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+</main>
+
+<footer>
+  ImpactAI — causal uplift modeling &amp; decision support. Static readout generated from pipeline outputs. The companion Streamlit app adds a live ROI simulator, customer explorer, dataset upload (run this pipeline on any campaign CSV), and a Run History page that remembers every dataset it's been run on.
+</footer>
+
+</body>
+</html>

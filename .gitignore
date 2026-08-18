@@ -1,0 +1,36 @@
+# Secrets -- NEVER commit these
+.streamlit/secrets.toml
+.env
+*.pem
+*.key
+
+# Generated/local run data
+data/dataset.csv
+data/dataset_clean.csv
+data/uploads/
+data/*.json
+data/*.txt
+outputs/*.csv
+outputs/*.json
+outputs/*.txt
+outputs/*.docx
+figures/*.png
+runs/
+job_queue/
+job_status/
+.pipeline.lock
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+venv/
+.venv/
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
+*.log

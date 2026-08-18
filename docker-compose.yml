@@ -1,0 +1,25 @@
+services:
+  impactai:
+    build: .
+    ports:
+      - "8501:8501"
+    volumes:
+      # Persist data/runs/outputs across container restarts -- without this,
+      # every restart loses all memory (run history) and requires re-running
+      # the default pipeline from scratch.
+      - ./data:/app/data
+      - ./outputs:/app/outputs
+      - ./figures:/app/figures
+      - ./runs:/app/runs
+    environment:
+      # Set your own key here (or in a .env file, NOT committed to git) to
+      # enable the optional real-LLM explanation path. Leave unset to use
+      # the free, offline, deterministic template narrator (the default).
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s

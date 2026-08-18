@@ -1,0 +1,343 @@
+"""
+ImpactAI - Explainable AI / LLM Decision-Support Layer
+
+Design principle (per the review recommendations): the LLM must be GROUNDED
+-- it only narrates numbers that were actually computed upstream. It never
+invents a probability, a driver, or a dollar figure. Concretely:
+
+  1. A deterministic "evidence builder" pulls verified facts about a customer
+     from the scored dataset (predicted uplift, percentile rank, top SHAP-style
+     drivers, recommended action, confidence band from model agreement).
+  2. That evidence object -- not free text -- is what gets passed to the
+     language layer. The language layer's ONLY job is to phrase the evidence
+     fluently; it is never allowed to add facts.
+
+Two interchangeable implementations are provided:
+  - `template_explain()`: a deterministic, zero-dependency, zero-latency
+    narrator. This is what ships by default (no external API needed, fully
+    reproducible, always available -- see 'graceful fallback' below).
+  - `claude_explain()`: an OPTIONAL real LLM call (Claude, via the Anthropic
+    API) that takes the SAME evidence object and asks the model to phrase it
+    for a business audience. Included but disabled by default since this
+    sandboxed script has no API key configured; swap ANTHROPIC_API_KEY in
+    and set USE_REAL_LLM=True to activate it. If the API call fails for any
+    reason (network, rate limit, key), the pipeline automatically falls back
+    to template_explain() -- this is the "graceful fallback" guardrail.
+"""
+
+import os
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = ROOT / "src"
+import sys
+sys.path.insert(0, str(SRC_DIR))
+from schema_config import load_config
+
+import os
+import json
+import numpy as np
+import pandas as pd
+
+OUT_DIR = str(ROOT / "outputs")
+USE_REAL_LLM = False  # flip to True + set ANTHROPIC_API_KEY to use a real LLM call
+
+CFG = load_config()
+NUM_FEATURES = CFG["numeric_features"]
+CAT_FEATURES = CFG["categorical_features"]
+ID_COL = CFG.get("id_col") or "customer_id"
+OUTCOME_COL = CFG["outcome_col"]
+
+
+def confidence_band(row, model_cols=("ite_t_learner", "ite_x_learner", "ite_causal_forest")):
+    """Confidence = agreement across the 3 independently-fit uplift estimators.
+    Low spread + same sign across all 3 models = High confidence.
+    This is a real, computable signal -- not an LLM guess."""
+    vals = row[list(model_cols)].values.astype(float)
+    same_sign = np.all(vals > 0) or np.all(vals < 0)
+    spread = vals.max() - vals.min()
+    if same_sign and spread < 0.01:
+        return "High"
+    elif same_sign:
+        return "Medium"
+    else:
+        return "Low"
+
+
+def top_drivers(row, population_stats):
+    """Dataset-agnostic, rule-based driver attribution: ranks this customer's
+    numeric features by how many standard deviations they sit from the
+    population mean, and notes any categorical feature values that are a
+    population minority (i.e. distinctive, not the modal category). Works on
+    any schema -- no hardcoded feature names -- while staying grounded: every
+    phrase reflects an actual computed z-score or frequency, nothing invented.
+    """
+    scored = []
+    for col in NUM_FEATURES:
+        mean, std = population_stats["numeric"][col]
+        if std > 0:
+            z = (row[col] - mean) / std
+            if abs(z) >= 0.75:  # only flag features that are meaningfully unusual
+                direction = "high" if z > 0 else "low"
+                scored.append((abs(z), f"{direction} {col} ({row[col]:.2g} vs. population mean {mean:.2g})"))
+    for col in CAT_FEATURES:
+        freq = population_stats["categorical"][col].get(str(row[col]), 1.0)
+        if freq < 0.35:  # a minority category is more distinctive/informative than the mode
+            scored.append((1 - freq, f"{col} = '{row[col]}' (a minority segment, {freq:.0%} of customers)"))
+
+    scored.sort(key=lambda x: -x[0])
+    drivers = [desc for _, desc in scored[:3]]
+    if not drivers:
+        drivers.append("average customer profile with no single dominant driver")
+    return drivers
+
+
+def compute_population_stats(df):
+    """Pre-compute population means/stds and categorical frequencies once,
+    so top_drivers() can be called per-row cheaply without recomputing."""
+    stats = {"numeric": {}, "categorical": {}}
+    for col in NUM_FEATURES:
+        stats["numeric"][col] = (df[col].mean(), df[col].std())
+    for col in CAT_FEATURES:
+        stats["categorical"][col] = df[col].astype(str).value_counts(normalize=True).to_dict()
+    return stats
+
+
+MODEL_COL_MAP = {"T-Learner": "ite_t_learner", "X-Learner": "ite_x_learner", "Causal Forest": "ite_causal_forest"}
+
+def load_best_model_col():
+    with open(f"{OUT_DIR}/best_uplift_model.txt") as f:
+        name = f.read().strip()
+    return MODEL_COL_MAP[name], name
+
+
+def build_evidence(row, best_col, population_stats):
+    """The single source of truth passed to the language layer. Every field
+    here is a verified, computed value -- nothing here is generated by an LLM."""
+    ite = float(row[best_col])
+    action = "TARGET" if ite > 0.005 else ("DO NOT TARGET" if ite < -0.002 else "LOW PRIORITY / OPTIONAL")
+    return {
+        "customer_id": int(row[ID_COL]) if ID_COL in row.index else int(row.name),
+        "predicted_uplift_pct_points": round(ite * 100, 2),
+        "percentile_rank": None,  # filled in by caller (needs full distribution)
+        "confidence": confidence_band(row),
+        "top_drivers": top_drivers(row, population_stats),
+        "recommended_action": action,
+        "model_agreement": {
+            "t_learner": round(float(row["ite_t_learner"]) * 100, 2),
+            "x_learner": round(float(row["ite_x_learner"]) * 100, 2),
+            "causal_forest": round(ite * 100, 2),
+        },
+    }
+
+
+def template_explain(evidence):
+    """Deterministic natural-language narration of the evidence object.
+    Zero external dependency; this is the default, always-available path."""
+    e = evidence
+    uplift = e["predicted_uplift_pct_points"]
+    direction = "increase" if uplift > 0 else "decrease" if uplift < 0 else "have no effect on"
+    drivers_txt = "; ".join(e["top_drivers"])
+    outcome_phrase = f"'{OUTCOME_COL}' probability"
+
+    lines = []
+    lines.append(
+        f"Customer {e['customer_id']}: Applying this treatment to this customer is "
+        f"predicted to {direction} their {outcome_phrase} by {abs(uplift):.2f} percentage points "
+        f"(top {100 - e['percentile_rank']:.0f}% of all customers by predicted responsiveness)."
+        if e["percentile_rank"] is not None else
+        f"Customer {e['customer_id']}: Applying this treatment to this customer is "
+        f"predicted to {direction} their {outcome_phrase} by {abs(uplift):.2f} percentage points."
+    )
+    lines.append(f"Confidence: {e['confidence']} (based on agreement across 3 independently-fit causal models: "
+                 f"T-Learner {e['model_agreement']['t_learner']:+.2f}pp, "
+                 f"X-Learner {e['model_agreement']['x_learner']:+.2f}pp, "
+                 f"Causal Forest {e['model_agreement']['causal_forest']:+.2f}pp).")
+    lines.append(f"Primary factors: {drivers_txt}.")
+    lines.append(f"Recommended action: {e['recommended_action']}.")
+    return " ".join(lines)
+
+
+def claude_explain(evidence):
+    """CLOUD LLM path. Only phrases the evidence object -- the system
+    prompt explicitly forbids introducing any number not present in `evidence`,
+    which is the grounding guardrail requested in the project review."""
+    import urllib.request
+
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise RuntimeError("No ANTHROPIC_API_KEY set -- falling back to template_explain()")
+
+    system_prompt = (
+        "You are a marketing analytics explainer. You will be given a JSON evidence "
+        "object containing ONLY verified, model-computed facts. Rephrase it fluently "
+        "for a marketing manager in 3-4 sentences. Do NOT invent, estimate, or alter "
+        "any number, driver, or recommendation that is not explicitly present in the "
+        "JSON. If information is missing, say so rather than guessing."
+    )
+    body = json.dumps({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 300,
+        "system": system_prompt,
+        "messages": [{"role": "user", "content": json.dumps(evidence)}],
+    }).encode()
+
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read())
+    return "".join(block["text"] for block in data["content"] if block["type"] == "text")
+
+
+def ollama_explain(evidence, model="llama3.2", host=None):
+    """LOCAL LLM path -- calls a locally-running Ollama server
+    (https://ollama.com), which the user installs and runs themselves
+    (`ollama pull llama3.2 && ollama serve`). This is genuinely local: no
+    data leaves the machine, no API key, no per-call cost. Same grounding
+    guardrail as the cloud path -- the model can only rephrase the evidence
+    object, never invent a number.
+
+    This machine (the one running this pipeline) has no network access to
+    ollama.com to install/pull a model, so this path could not be tested
+    end-to-end in this environment -- only its fallback-on-failure behavior
+    was verified. On a real machine with Ollama actually running, this talks
+    to a real local server, no different in principle from any other local
+    HTTP service call.
+    """
+    import urllib.request
+
+    host = host or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    system_prompt = (
+        "You are a marketing analytics explainer. You will be given a JSON evidence "
+        "object containing ONLY verified, model-computed facts. Rephrase it fluently "
+        "for a marketing manager in 3-4 sentences. Do NOT invent, estimate, or alter "
+        "any number, driver, or recommendation that is not explicitly present in the "
+        "JSON. If information is missing, say so rather than guessing."
+    )
+    body = json.dumps({
+        "model": model,
+        "prompt": f"{system_prompt}\n\nEvidence:\n{json.dumps(evidence)}",
+        "stream": False,
+    }).encode()
+
+    req = urllib.request.Request(
+        f"{host.rstrip('/')}/api/generate",
+        data=body,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read())
+        return data["response"].strip()
+    except Exception as e:
+        raise RuntimeError(
+            f"Could not reach Ollama at {host} ({e}). Is `ollama serve` running "
+            f"and has `ollama pull {model}` been run?"
+        )
+
+
+def explain(evidence, llm_mode="template"):
+    """Dispatches to whichever explanation engine was configured for this
+    run (see model_choice.json's 'llm_mode' field, set via --llm_mode on
+    the CLI or the Streamlit Upload Dataset page). On ANY failure of the
+    ollama/claude path -- network issue, server not running, bad API key,
+    rate limit, anything -- this deterministically falls back to the
+    template narrator, so a broken LLM configuration never breaks the
+    pipeline. The returned 'source' field always tells you which path
+    actually produced the text, so this is never silently misreported."""
+    if llm_mode == "claude":
+        try:
+            return claude_explain(evidence), "claude_api"
+        except Exception as e:
+            print(f"  [fallback] Claude API call failed ({e}); using template narrator.")
+    elif llm_mode == "ollama":
+        try:
+            return ollama_explain(evidence), "ollama_local"
+        except Exception as e:
+            print(f"  [fallback] Ollama call failed ({e}); using template narrator.")
+    return template_explain(evidence), "template"
+
+
+def main():
+    df = pd.read_csv(f"{OUT_DIR}/scored_customers.csv")
+    best_col, best_name = load_best_model_col()
+    print(f"Using best uplift model from stage 04: {best_name} ({best_col})")
+
+    model_choice_path = ROOT / "data" / "model_choice.json"
+    llm_mode = "template"
+    if model_choice_path.exists():
+        with open(model_choice_path) as f:
+            llm_mode = json.load(f).get("llm_mode", "template")
+    print(f"Explanation engine: {llm_mode}")
+
+    population_stats = compute_population_stats(df)
+
+    # percentile rank by predicted uplift (best model), for context in the narration
+    df["percentile_rank"] = df[best_col].rank(pct=True) * 100
+
+    # Explain a representative sample: top 3, bottom 3 (sleeping-dog risk), and 4 random
+    top3 = df.nlargest(3, best_col)
+    bottom3 = df.nsmallest(3, best_col)
+    sample_random = df.sample(4, random_state=42)
+    dedup_key = ID_COL if ID_COL in df.columns else df.index.name or df.columns[0]
+    sample = pd.concat([top3, bottom3, sample_random]).drop_duplicates(subset=dedup_key)
+
+    explanations = []
+    for _, row in sample.iterrows():
+        evidence = build_evidence(row, best_col, population_stats)
+        evidence["percentile_rank"] = float(row["percentile_rank"])
+        text, source = explain(evidence, llm_mode=llm_mode)
+        explanations.append({
+            "customer_id": evidence["customer_id"],
+            "predicted_uplift_pp": evidence["predicted_uplift_pct_points"],
+            "recommended_action": evidence["recommended_action"],
+            "confidence": evidence["confidence"],
+            "explanation": text,
+            "generation_source": source,
+        })
+        print(f"\n--- Customer {evidence['customer_id']} [{evidence['recommended_action']}] ---")
+        print(text)
+
+    exp_df = pd.DataFrame(explanations)
+    exp_df.to_csv(f"{OUT_DIR}/sample_llm_explanations.csv", index=False)
+    print(f"\nSaved -> {OUT_DIR}/sample_llm_explanations.csv")
+
+    # --- Aggregate, portfolio-level explanation for the marketing manager ---
+    n_target = (df[best_col] > 0.005).sum()
+    n_avoid = (df[best_col] < -0.002).sum()
+    n_low = len(df) - n_target - n_avoid
+    portfolio_evidence = {
+        "total_customers_scored": int(len(df)),
+        "recommended_target_count": int(n_target),
+        "recommended_avoid_count": int(n_avoid),
+        "low_priority_count": int(n_low),
+        "mean_predicted_uplift_pp": round(float(df[best_col].mean() * 100), 3),
+    }
+    with open(f"{OUT_DIR}/portfolio_summary_evidence.json", "w") as f:
+        json.dump(portfolio_evidence, f, indent=2)
+
+    portfolio_text = (
+        f"Out of {portfolio_evidence['total_customers_scored']:,} scored customers, the model "
+        f"recommends actively targeting {portfolio_evidence['recommended_target_count']:,} "
+        f"(predicted positive uplift), avoiding "
+        f"{portfolio_evidence['recommended_avoid_count']:,} customers who show a predicted "
+        f"NEGATIVE response to treatment (a 'sleeping dog' effect -- treating them is predicted "
+        f"to reduce their '{OUTCOME_COL}' probability), and treats the remaining "
+        f"{portfolio_evidence['low_priority_count']:,} as low priority / optional. "
+        f"Average predicted uplift across the full customer base is "
+        f"{portfolio_evidence['mean_predicted_uplift_pp']:+.3f} percentage points."
+    )
+    print("\n=== Portfolio-Level Summary ===")
+    print(portfolio_text)
+    with open(f"{OUT_DIR}/portfolio_summary_text.txt", "w") as f:
+        f.write(portfolio_text)
+
+
+if __name__ == "__main__":
+    main()
