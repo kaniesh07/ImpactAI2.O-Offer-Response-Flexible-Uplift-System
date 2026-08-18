@@ -24,14 +24,14 @@ RUN useradd --create-home --shell /bin/bash appuser \
     && chown -R appuser:appuser /app
 USER appuser
 
-EXPOSE 8501
+EXPOSE 10000
 
 # Container-level health check, polls Streamlit's own health endpoint
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -f http://localhost:8501/_stcore/health || exit 1
+    CMD curl -f http://localhost:10000/_stcore/health || exit 1
 
 ENTRYPOINT ["streamlit", "run", "app.py", \
-    "--server.port=8501", \
+    "--server.port=10000", \
     "--server.address=0.0.0.0", \
     "--server.headless=true", \
     "--server.maxUploadSize=100"]
